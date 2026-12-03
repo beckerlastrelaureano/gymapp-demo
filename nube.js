@@ -24,10 +24,16 @@
   var SEGUNDOS_ENTRE_BAJADAS = 20;
 
   var setPrevio = Storage.prototype.setItem;
+  var getNativo = Storage.prototype.getItem;
   var aplicando = false;
 
   function leer(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
-  function guardarLocal(k, v) { aplicando = true; try { setPrevio.call(localStorage, k, JSON.stringify(v)); } finally { aplicando = false; } }
+  function guardarLocal(k, v) {
+    aplicando = true;
+    try { setPrevio.call(localStorage, k, k === CLAVE_DATOS ? achicar(JSON.stringify(v)) : JSON.stringify(v)); }
+    catch (e) { console.error(e); }
+    finally { aplicando = false; }
+  }
   var cfg = leer(CLAVE_NUBE);
   function guardarCfg() { guardarLocal(CLAVE_NUBE, cfg); }
   function esDueno() { return !!(cfg && cfg.rol === 'dueno'); }
@@ -179,8 +185,88 @@
       return medios[v.slice(PREFIJO_MEDIO.length)] || v; // si falta, queda la referencia (no se pierde al guardar)
     });
   }
-  // Las imágenes que ya están en este dispositivo no se vuelven a bajar.
-  (function () { var d = leer(CLAVE_DATOS); if (d) sacarMedios(d); })();
+  // ----- Imágenes en este dispositivo ---------------------------------
+  // localStorage tiene lugar para unos 5 MB por sitio. Con varios GIF propios el gimnasio lo
+  // pasaba: el navegador rechazaba cada guardado, no se subía nada a la nube y la bajada
+  // siguiente pisaba lo que se había cargado (rutinas, alumnos y pesos "no quedaban").
+  // Ahora en localStorage quedan solo las referencias "medio:{id}"; las imágenes van a
+  // IndexedDB (sin ese límite) y getItem las vuelve a poner, así la app las ve igual.
+  var versionMedios = 0;
+  var cacheCrudo = null, cacheVersion = -1, cacheExpandido = null;
+  function expandir(crudo) {
+    if (typeof crudo !== 'string' || crudo.indexOf('"' + PREFIJO_MEDIO) < 0) return crudo;
+    if (crudo === cacheCrudo && cacheVersion === versionMedios) return cacheExpandido;
+    var salida = crudo;
+    try { salida = JSON.stringify(ponerMedios(JSON.parse(crudo))); } catch (e) { /* queda como estaba */ }
+    cacheCrudo = crudo; cacheVersion = versionMedios; cacheExpandido = salida;
+    return salida;
+  }
+  // Texto para guardar en localStorage: sin imágenes adentro (las nuevas van a IndexedDB).
+  function achicar(texto) {
+    if (typeof texto !== 'string' || texto.indexOf('"data:') < 0) return texto;
+    try {
+      var sm = sacarMedios(JSON.parse(texto));
+      sm.ids.forEach(guardarMedioLocal);
+      return JSON.stringify(sm.datos);
+    } catch (e) { return texto; }
+  }
+  Storage.prototype.getItem = function (k) {
+    var v = getNativo.call(this, k);
+    return this === localStorage && k === CLAVE_DATOS ? expandir(v) : v;
+  };
+
+  var BD_MEDIOS = 'gymapp-medios';
+  var guardadosLocal = {};
+  function abrirBd() {
+    return new Promise(function (ok, mal) {
+      if (!window.indexedDB) return mal(new Error('sin IndexedDB'));
+      var r = indexedDB.open(BD_MEDIOS, 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('m'); };
+      r.onsuccess = function () { ok(r.result); };
+      r.onerror = function () { mal(r.error); };
+    });
+  }
+  var bd = null;
+  function guardarMedioLocal(id) {
+    if (guardadosLocal[id] || !medios[id]) return;
+    guardadosLocal[id] = 1;
+    (bd ? Promise.resolve(bd) : abrirBd()).then(function (b) {
+      bd = b;
+      b.transaction('m', 'readwrite').objectStore('m').put(medios[id], id);
+    }).catch(function () { guardadosLocal[id] = 0; });
+  }
+  // Carga las imágenes guardadas en el dispositivo. Si la app ya arrancó con referencias,
+  // le avisa para que las muestre.
+  var mediosListos = abrirBd().then(function (b) {
+    bd = b;
+    return new Promise(function (ok) {
+      var r = b.transaction('m', 'readonly').objectStore('m').openCursor();
+      r.onsuccess = function () {
+        var c = r.result;
+        if (!c) return ok();
+        if (!medios[c.key]) medios[c.key] = c.value;
+        guardadosLocal[c.key] = 1;
+        c.continue();
+      };
+      r.onerror = function () { ok(); };
+    });
+  }).catch(function () { /* sin IndexedDB: se bajan de la nube cada vez */ }).then(function () {
+    versionMedios++;
+    avisarApp();
+  });
+  function avisarApp() {
+    var v = localStorage.getItem(CLAVE_DATOS);
+    if (!v || v.indexOf('"data:') < 0) return;
+    try { window.dispatchEvent(new StorageEvent('storage', { key: CLAVE_DATOS, newValue: v })); } catch (e) { /* nada */ }
+  }
+
+  // Lo que ya estaba guardado con las imágenes adentro se pasa a IndexedDB ahora.
+  (function () {
+    var crudo = getNativo.call(localStorage, CLAVE_DATOS);
+    if (!crudo || crudo.indexOf('"data:') < 0) return;
+    var chico = achicar(crudo);
+    if (chico !== crudo) { try { setPrevio.call(localStorage, CLAVE_DATOS, chico); } catch (e) { console.error(e); } }
+  })();
   function rutaMedio(gid, id, i) { return 'gimnasios/' + encodeURIComponent(gid) + '/medios/' + id + '-' + i; }
   function bajarMedios(gid, ids) {
     var faltan = ids.filter(function (id) { return !medios[id]; });
@@ -194,6 +280,8 @@
           if (r.some(function (p) { return !p; })) return;
           medios[id] = [p0.d].concat(r.map(function (p) { return p.d; })).join('');
           enNube[id] = 1;
+          versionMedios++;
+          guardarMedioLocal(id);
         });
       });
     }));
@@ -264,7 +352,9 @@
     var nuevo = JSON.stringify(d);
     if (localStorage.getItem(CLAVE_DATOS) === nuevo) return;
     aplicando = true;
-    try { setPrevio.call(localStorage, CLAVE_DATOS, nuevo); } finally { aplicando = false; }
+    try { setPrevio.call(localStorage, CLAVE_DATOS, achicar(nuevo)); }
+    catch (e) { console.error(e); }
+    finally { aplicando = false; }
     try { window.dispatchEvent(new StorageEvent('storage', { key: CLAVE_DATOS, newValue: nuevo })); } catch (e) { location.reload(); }
   }
 
@@ -272,9 +362,13 @@
   // sinGuardar: hay cambios de este dispositivo que la nube rechazó. Mientras tanto no se
   // baja nada, porque pisaría esos cambios (antes se perdía la rutina o el GIF recién cargado).
   var bajando = false, pendiente = null, subiendo = false, sinGuardar = false;
+  // Cuántos cambios hizo este dispositivo. Si cambia mientras se baja, lo bajado ya es viejo
+  // (con internet lento, antes pisaba el peso o la rutina recién cargados).
+  var cambiosLocales = 0;
   function bajar(primera) {
     if (!cfg || !cfg.gid || bajando || pendiente || subiendo || sinGuardar) return Promise.resolve();
     bajando = true;
+    var cambiosAlEmpezar = cambiosLocales;
     var gid = cfg.gid;
     return Promise.all([leerDoc('gimnasios/' + encodeURIComponent(gid)), listarAlumnos(gid)]).then(function (r) {
       var principal = r[0];
@@ -291,7 +385,7 @@
         guardarLocal(CLAVE_LICENCIA, { codigo: principal.codigo, gimnasio: JSON.parse(principal.datos).gym.nombre, verificado: Date.now() });
         if (window.gymLicenciaControlar) window.gymLicenciaControlar();
       }
-      if (pendiente || subiendo || sinGuardar) return; // hubo un cambio local mientras bajaba: se sube primero
+      if (pendiente || subiendo || sinGuardar || cambiosLocales !== cambiosAlEmpezar) return; // hubo un cambio local mientras bajaba: se sube primero
       var d = componer(principal, r[1]);
       recordar(d);
       aplicar(d);
@@ -352,9 +446,14 @@
     }).then(function () { subiendo = false; });
   }
 
+  // Los datos del gimnasio se guardan sin imágenes. Aunque el navegador rechace el guardado,
+  // el cambio se sube igual a la nube (antes se perdía).
   Storage.prototype.setItem = function (k, v) {
-    setPrevio.call(this, k, v);
-    if (!aplicando && this === localStorage && k === CLAVE_DATOS && cfg && cfg.gid) programarSubida();
+    if (this !== localStorage || k !== CLAVE_DATOS) return setPrevio.call(this, k, v);
+    var error = null;
+    try { setPrevio.call(this, k, achicar(v)); } catch (e) { error = e; }
+    if (!aplicando && cfg && cfg.gid) { cambiosLocales++; programarSubida(); }
+    if (error) throw error;
   };
 
   // ----- Pantallas -----------------------------------------------------
@@ -583,7 +682,8 @@
     }
     if (cfg && cfg.gid) {
       if (!leer(CLAVE_DATOS)) pantallaCarga();
-      bajar(true);
+      // Primero las imágenes de este dispositivo, así no se vuelven a bajar (máximo 2 segundos).
+      Promise.race([mediosListos, new Promise(function (ok) { setTimeout(ok, 2000); })]).then(function () { bajar(true); });
       setInterval(function () { if (document.visibilityState === 'visible') bajar(false); }, SEGUNDOS_ENTRE_BAJADAS * 1000);
       document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') bajar(false); });
     } else if (instalada() && !leer(CLAVE_LICENCIA) && !leer('gymapp-quiere-demo')) {
