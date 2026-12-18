@@ -21,7 +21,12 @@
   var CLAVE_NUBE = 'gymapp-nube';
   var CLAVE_SESION = 'gymapp-sesion';
   var NOMBRE_DEMO = 'Gimnasio Demo';
-  var SEGUNDOS_ENTRE_BAJADAS = 20;
+  // Cada cuánto se busca lo nuevo. Solo se baja lo que cambió (antes se bajaba todo cada
+  // 20 segundos en cada celular abierto y se agotaba el límite diario gratis de Firebase).
+  var SEGUNDOS_ENTRE_BAJADAS = 60;
+  var MINUTOS_ENTRE_BAJADAS_COMPLETAS = 30;
+  // Margen para relojes de celulares un poco atrasados.
+  var MARGEN_RELOJ_MS = 10 * 60 * 1000;
 
   var setPrevio = Storage.prototype.setItem;
   var getNativo = Storage.prototype.getItem;
@@ -126,6 +131,51 @@
         });
     }
     return pagina('');
+  }
+  // Solo el campo "actualizado": cuesta una lectura y casi nada de datos.
+  function leerActualizado(ruta) {
+    return pedir(BASE + '/' + ruta + '?key=' + API_KEY + '&mask.fieldPaths=actualizado', { cache: 'no-store' })
+      .then(function (d) { return d ? deCampos(d).actualizado : null; });
+  }
+  // Alumnos que cambiaron después de "desde". Si no cambió ninguno, cuesta una sola lectura.
+  function alumnosCambiados(gid, desde) {
+    return pedir(BASE + '/gimnasios/' + encodeURIComponent(gid) + ':runQuery?key=' + API_KEY, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+      body: JSON.stringify({ structuredQuery: { from: [{ collectionId: 'alumnos' }], where: { fieldFilter: { field: { fieldPath: 'actualizado' }, op: 'GREATER_THAN', value: { integerValue: String(desde) } } } } })
+    }).then(function (res) {
+      return (res || []).filter(function (x) { return x.document; }).map(function (x) {
+        var o = deCampos(x.document); o.id = x.document.name.split('/').pop(); return o;
+      });
+    });
+  }
+  // Lo último bajado, para pedir a la nube solo lo que cambió desde entonces.
+  var memo = null; // { gid, principal, alumnos: { id: doc }, maxAlumno, completa }
+  function traerTodo(gid, primera) {
+    var completa = primera || !memo || memo.gid !== gid ||
+      Date.now() - memo.completa > MINUTOS_ENTRE_BAJADAS_COMPLETAS * 60000;
+    if (completa) {
+      return Promise.all([leerDoc('gimnasios/' + encodeURIComponent(gid)), listarAlumnos(gid)]).then(function (r) {
+        var m = { gid: gid, principal: r[0], alumnos: {}, maxAlumno: 0, completa: Date.now() };
+        r[1].forEach(function (o) { m.alumnos[o.id] = o; if (o.actualizado > m.maxAlumno) m.maxAlumno = o.actualizado; });
+        if (r[0]) memo = m;
+        return r;
+      });
+    }
+    var m = memo;
+    var principal = leerActualizado('gimnasios/' + encodeURIComponent(gid)).then(function (act) {
+      if (act && m.principal && act === m.principal.actualizado) return m.principal;
+      return leerDoc('gimnasios/' + encodeURIComponent(gid));
+    });
+    var cambiados = alumnosCambiados(gid, Math.max(0, m.maxAlumno - MARGEN_RELOJ_MS)).catch(function (e) {
+      if (e && e.status === 429) throw e;
+      return listarAlumnos(gid); // si la consulta no anda, se baja todo como antes
+    });
+    return Promise.all([principal, cambiados]).then(function (r) {
+      if (!r[0] || memo !== m) return [r[0], r[1]];
+      m.principal = r[0];
+      r[1].forEach(function (o) { m.alumnos[o.id] = o; if (o.actualizado > m.maxAlumno) m.maxAlumno = o.actualizado; });
+      return [r[0], Object.keys(m.alumnos).map(function (k) { return m.alumnos[k]; })];
+    });
   }
   function buscarPorCodigo(codigo) {
     return pedir(BASE + ':runQuery?key=' + API_KEY, {
@@ -370,7 +420,7 @@
     bajando = true;
     var cambiosAlEmpezar = cambiosLocales;
     var gid = cfg.gid;
-    return Promise.all([leerDoc('gimnasios/' + encodeURIComponent(gid)), listarAlumnos(gid)]).then(function (r) {
+    return traerTodo(gid, primera).then(function (r) {
       var principal = r[0];
       if (!principal) { if (primera) avisar('No encontramos ese gimnasio. Pedile el link de nuevo a tu gimnasio.'); return; }
       return bajarMedios(gid, refsDe(JSON.parse(principal.datos))).then(function () { return r; });
